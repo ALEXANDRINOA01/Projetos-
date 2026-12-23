@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Site_CIEVS - Monitor de notícias em saúde para apoio ao CIEVS.
+"""Site_CIEVS - Painel de notícias em saúde para apoio ao CIEVS.
 
-Agrega notícias de fontesRSS públicas do Amazonas e do Brasil, filtra por
-assuntos de saúde e exibe em um site local na rede interna.
+Base: portal da Fundação de Vigilância em Saúde do Amazonas - Dra. Rosemary
+Costa Pinto (FVS-RCP), https://www.fvs.am.gov.br/ — notícias do /noticias,
+identidade visual e atalhos institucionais. Complementa com fontes RSS
+públicas do Amazonas e do Brasil, filtra por assuntos de saúde e exibe em um
+site local na rede interna.
 
 Uso:
     py -3 Site_CIEVS.py
@@ -37,10 +40,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
@@ -95,7 +99,21 @@ USER_AGENT = (
     "(Site_CIEVS - monitor de notícias públicas)"
 )
 
-# Fontes RSS/Atom. Edite livremente: (região, nome, url)
+# Base do painel: portal oficial da FVS-RCP/AM (sem feed RSS; lido via HTML).
+FVS_BASE = "https://www.fvs.am.gov.br"
+FVS_NOTICIAS = FVS_BASE + "/noticias"
+FVS_PAGINAS = 2  # 20 notícias por página
+
+# Atalhos para o portal FVS-RCP, exibidos no topo do painel.
+ATALHOS_FVS = [
+    ("Painéis de Dados", FVS_BASE + "/dadossaude"),
+    ("Boletim Epidemiológico", FVS_BASE + "/boletim-epidemiologico"),
+    ("Revista Vigilância em Pauta", FVS_BASE + "/revista-vigilancia"),
+    ("Notícias FVS-RCP", FVS_NOTICIAS),
+    ("Ouvidoria", FVS_BASE + "/#ouvidoria"),
+]
+
+# Fontes RSS/Atom complementares. Edite livremente: (região, nome, url)
 # região: "Amazonas" ou "Brasil"
 FONTES = [
     ("Brasil", "Ministério da Saúde", "https://www.gov.br/saude/pt-br/assuntos/noticias/RSS"),
@@ -107,6 +125,7 @@ FONTES = [
 
 # Fontes exclusivas de saúde passam direto, sem filtro por palavra-chave.
 FONTES_EXCLUSIVAS_SAUDE = {
+    "FVS-RCP",
     "Ministério da Saúde",
     "Agência Brasil – Saúde",
     "G1 Ciência e Saúde",
@@ -402,7 +421,7 @@ def _parse_feed(conteudo: bytes, fonte: str, regiao: str) -> List[Noticia]:
 def _baixar_url(url: str) -> bytes:
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+        "Accept": "text/html, application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
         "Accept-Encoding": "gzip, deflate",
     }
     req = Request(url, headers=headers)
@@ -459,6 +478,136 @@ def buscar_fonte(regiao: str, nome: str, url: str) -> tuple[List[Noticia], Statu
 
 
 # ---------------------------------------------------------------------------
+# Coleta do portal FVS-RCP (HTML de /noticias)
+# ---------------------------------------------------------------------------
+_MESES_PT = {
+    "jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6,
+    "jul": 7, "ago": 8, "set": 9, "out": 10, "nov": 11, "dez": 12,
+}
+# Amazonas não observa horário de verão (UTC-4).
+_TZ_AM = timezone(timedelta(hours=-4))
+
+
+def _parse_data_portugues(valor: str) -> Optional[datetime]:
+    """Interpreta datas do portal FVS, ex.: '23 Dez 2026'."""
+    if not valor:
+        return None
+    partes = _limpar_texto(valor).split()
+    if len(partes) != 3:
+        return None
+    dia, mes, ano = partes
+    mes_num = _MESES_PT.get(mes[:3].lower())
+    try:
+        return datetime(
+            int(ano), mes_num, int(dia), tzinfo=_TZ_AM
+        ) if mes_num else None
+    except (TypeError, ValueError):
+        return None
+
+
+class _ParserNoticiasFVS(HTMLParser):
+    """Extrai cartões de notícia do HTML de /noticias do portal FVS-RCP."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.noticias: List[Noticia] = []
+        self._data_atual: str = ""
+        self._em_data: bool = False
+        self._em_span_titulo: bool = False
+        self._em_link_titulo: bool = False
+        self._href: str = ""
+        self._titulo: list = []
+
+    @staticmethod
+    def _tem_classe(attrs, nome: str) -> bool:
+        classes = (dict(attrs).get("class") or "").split()
+        return nome in classes
+
+    def handle_starttag(self, tag: str, attrs):
+        if tag == "span":
+            if self._tem_classe(attrs, "news-date-time"):
+                self._em_data = True
+                self._data_atual = ""
+            elif self._tem_classe(attrs, "news-title"):
+                self._em_span_titulo = True
+        elif tag == "a" and self._em_span_titulo and self._tem_classe(attrs, "news-title"):
+            self._em_link_titulo = True
+            self._href = dict(attrs).get("href") or ""
+            self._titulo = []
+
+    def handle_data(self, data: str):
+        if self._em_data:
+            self._data_atual += data
+        elif self._em_link_titulo:
+            self._titulo.append(data)
+
+    def handle_endtag(self, tag: str):
+        if tag == "span":
+            self._em_data = False
+            self._em_span_titulo = False
+        elif tag == "a" and self._em_link_titulo:
+            self._em_link_titulo = False
+            titulo = _limpar_texto("".join(self._titulo))
+            # O portal trunca o título na listagem com " ..."; o link leva ao texto completo.
+            titulo = re.sub(r"\s*\.{2,}\s*$", "", titulo).strip()
+            link = _url_segura(urljoin(FVS_BASE, self._href))
+            if titulo and link:
+                self.noticias.append(
+                    Noticia(
+                        titulo=titulo,
+                        link=link,
+                        resumo="",
+                        data=_parse_data_portugues(self._data_atual),
+                        fonte="FVS-RCP",
+                        regiao="Amazonas",
+                    )
+                )
+            self._href = ""
+            self._titulo = []
+
+
+def buscar_fvs() -> tuple[List[Noticia], StatusFonte]:
+    """Lê as primeiras páginas de /noticias do portal FVS-RCP."""
+    noticias: List[Noticia] = []
+    vistos = set()
+    try:
+        for pagina in range(1, FVS_PAGINAS + 1):
+            url = FVS_NOTICIAS if pagina == 1 else f"{FVS_NOTICIAS}?page={pagina}"
+            bruto = _baixar_url(url)
+            texto = bruto.decode("utf-8", errors="replace")
+            parser = _ParserNoticiasFVS()
+            parser.feed(texto)
+            parser.close()
+            if not parser.noticias:
+                break
+            for n in parser.noticias:
+                if n.link not in vistos:
+                    vistos.add(n.link)
+                    noticias.append(n)
+            if len(noticias) >= MAX_POR_FONTE * FVS_PAGINAS:
+                break
+        return noticias, StatusFonte(
+            nome="FVS-RCP", regiao="Amazonas", url=FVS_NOTICIAS,
+            ok=True, quantidade=len(noticias),
+        )
+    except HTTPError as e:
+        return [], StatusFonte(
+            nome="FVS-RCP", regiao="Amazonas", url=FVS_NOTICIAS,
+            ok=False, erro=f"HTTP {e.code}",
+        )
+    except URLError as e:
+        return [], StatusFonte(
+            nome="FVS-RCP", regiao="Amazonas", url=FVS_NOTICIAS,
+            ok=False, erro=f"Erro de conexão: {e.reason}",
+        )
+    except Exception as e:
+        return [], StatusFonte(
+            nome="FVS-RCP", regiao="Amazonas", url=FVS_NOTICIAS,
+            ok=False, erro=f"{type(e).__name__}: {e}",
+        )
+
+
+# ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
 _cache_lock = threading.Lock()
@@ -474,8 +623,9 @@ def obter_noticias(forcar: bool = False):
     brutas: List[Noticia] = []
     status: List[StatusFonte] = []
 
-    with ThreadPoolExecutor(max_workers=min(8, len(FONTES) or 1)) as ex:
-        futuros = {ex.submit(buscar_fonte, r, n, u): (r, n, u) for (r, n, u) in FONTES}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futuros = [ex.submit(buscar_fonte, r, n, u) for (r, n, u) in FONTES]
+        futuros.append(ex.submit(buscar_fvs))
         for fut in as_completed(futuros):
             itens, st = fut.result()
             brutas.extend(itens)
@@ -577,15 +727,18 @@ def _formatar_ts(ts: float) -> str:
 
 def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
                       atualizado_em: float, regiao_filtro: str, busca: str,
-                      mostrar_todas: bool = False) -> str:
+                      mostrar_todas: bool = False, fonte_filtro: str = "") -> str:
     total = len(noticias)
     total_am = sum(1 for n in noticias if n.regiao == "Amazonas")
     total_br = sum(1 for n in noticias if n.regiao == "Brasil")
+    total_fvs = sum(1 for n in noticias if n.fonte == "FVS-RCP")
     fontes_ok = sum(1 for s in status if s.ok)
     fontes_total = len(status)
 
     filtradas = noticias
-    if regiao_filtro in ("Amazonas", "Brasil"):
+    if fonte_filtro == "FVS-RCP":
+        filtradas = [n for n in filtradas if n.fonte == "FVS-RCP"]
+    elif regiao_filtro in ("Amazonas", "Brasil"):
         filtradas = [n for n in filtradas if n.regiao == regiao_filtro]
     if busca:
         b = _normalizar(busca)
@@ -595,9 +748,11 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
         ]
 
     def montar_query(regiao: str = "", q: str = "", tudo: bool = False,
-                     atualizar: bool = False) -> str:
+                     atualizar: bool = False, fonte: str = "") -> str:
         params = []
-        if regiao:
+        if fonte:
+            params.append("fonte=" + _esc(fonte))
+        elif regiao:
             params.append("regiao=" + _esc(regiao))
         if q:
             params.append("q=" + _esc(q))
@@ -608,13 +763,19 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
         return ("/atualizar?" if atualizar else "/?") + "&".join(params)
 
     def classe_aba(valor: str) -> str:
-        atual = regiao_filtro if regiao_filtro in ("Amazonas", "Brasil") else ""
+        atual = "FVS-RCP" if fonte_filtro == "FVS-RCP" else (
+            regiao_filtro if regiao_filtro in ("Amazonas", "Brasil") else ""
+        )
         return "aba ativa" if atual == valor else "aba"
 
     cards = []
     for n in filtradas:
         resumo_html = f'<p class="resumo">{_esc(n.resumo)}</p>' if n.resumo else ""
-        regiao_classe = "tag-am" if n.regiao == "Amazonas" else "tag-br"
+        regiao_classe = (
+            "tag-fvs" if n.fonte == "FVS-RCP"
+            else ("tag-am" if n.regiao == "Amazonas" else "tag-br")
+        )
+        card_classe = "card card-fvs" if n.fonte == "FVS-RCP" else "card"
         href = _url_segura(n.link)
         if href:
             titulo_html = (
@@ -630,7 +791,7 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
             titulo_html = _esc(n.titulo)
             acoes_html = '<span class="data">Link indisponível</span>'
         cards.append(f"""
-        <article class="card">
+        <article class="{card_classe}">
           <div class="meta">
             <span class="tag {regiao_classe}">{_esc(n.regiao)}</span>
             <span class="fonte">{_esc(n.fonte)}</span>
@@ -660,10 +821,22 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
             f'<span class="st-det">{detalhe}</span></li>'
         )
 
-    atualizar_href = montar_query(regiao_filtro, busca, mostrar_todas, atualizar=True)
-    alternar_filtro_href = montar_query(regiao_filtro, busca, not mostrar_todas)
-    limpar_busca_href = montar_query(regiao_filtro, "", mostrar_todas)
+    atualizar_href = montar_query(
+        regiao_filtro, busca, mostrar_todas, atualizar=True, fonte=fonte_filtro
+    )
+    alternar_filtro_href = montar_query(
+        regiao_filtro, busca, not mostrar_todas, fonte=fonte_filtro
+    )
+    limpar_busca_href = montar_query(
+        regiao_filtro, "", mostrar_todas, fonte=fonte_filtro
+    )
     texto_alternar = "Somente saúde" if mostrar_todas else "Mostrar todas"
+    atalhos_html = "".join(
+        f'<a class="atalho" href="{_esc(_url_segura(url))}" '
+        f'target="_blank" rel="noopener noreferrer">{_esc(rotulo)} ↗</a>'
+        for rotulo, url in ATALHOS_FVS
+        if _url_segura(url)
+    )
 
     return f"""<!doctype html>
 <html lang="pt-BR">
@@ -673,15 +846,16 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
   <title>Monitor de Notícias em Saúde | CIEVS</title>
   <style>
     :root {{
-      --bg: #eef3f8;
+      --bg: #f2f7f3;
       --card: #ffffff;
       --ink: #162636;
       --muted: #526577;
-      --line: #d3dfeb;
-      --brand: #0b6e4f;
-      --brand2: #0a5a86;
+      --line: #d3e3d8;
+      --brand: #197240;
+      --brand2: #0CA959;
       --am: #0f766e;
       --br: #1d4ed8;
+      --fvs: #0CA959;
       --danger: #b91c1c;
       --ok: #166534;
     }}
@@ -700,10 +874,10 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
     body.parede .topo h1 {{ font-size: 40px; }}
     body.parede .painel {{ font-size: 16px; }}
     .topo {{
-      background: linear-gradient(115deg, #0b6e4f 0%, #0a5a86 100%);
+      background: linear-gradient(115deg, #197240 0%, #0CA959 100%);
       color: #fff;
       padding: 26px 20px 22px;
-      border-bottom: 5px solid #084f39;
+      border-bottom: 5px solid #125530;
     }}
     .topo-inner {{
       max-width: 1500px;
@@ -727,14 +901,47 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
     }}
     .selo {{
       border: 1px solid rgba(255,255,255,0.65);
-      border-radius: 6px;
-      padding: 8px 14px;
+      border-radius: 13px;
+      padding: 8px 16px;
       font-weight: 700;
       font-size: 14px;
       letter-spacing: 0.5px;
       text-transform: uppercase;
-      background: rgba(255,255,255,0.10);
+      background: rgba(255,255,255,0.14);
     }}
+    .atalhos {{
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+      padding: 12px 20px;
+    }}
+    .atalhos-inner {{
+      max-width: 1500px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      font-size: 14px;
+    }}
+    .atalhos-rotulo {{
+      font-weight: 700;
+      color: var(--brand);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      font-size: 12px;
+      margin-right: 4px;
+    }}
+    .atalho {{
+      display: inline-block;
+      padding: 6px 12px;
+      border: 1px solid #bfe0c9;
+      border-radius: 6px;
+      background: #f2faf4;
+      color: var(--brand);
+      text-decoration: none;
+      font-weight: 600;
+    }}
+    .atalho:hover {{ background: #e3f5e8; border-color: var(--brand2); }}
     .container {{
       max-width: 1500px;
       margin: 0 auto;
@@ -847,8 +1054,10 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
       text-transform: uppercase;
       letter-spacing: 0.4px;
     }}
+    .tag-fvs {{ background: var(--fvs); }}
     .tag-am {{ background: var(--am); }}
     .tag-br {{ background: var(--br); }}
+    .card-fvs {{ border-left-color: var(--fvs); }}
     .fonte {{ color: var(--ink); font-weight: 700; }}
     .data {{ color: var(--muted); }}
     .titulo {{
@@ -929,24 +1138,32 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
   <header class="topo">
     <div class="topo-inner">
       <div>
-        <h1>Monitor de Notícias em Saúde</h1>
-        <p>Agregador de notícias públicas do Amazonas e do Brasil para apoio à vigilância em saúde</p>
+        <h1>Vigilância em Saúde — Painel CIEVS</h1>
+        <p>Fundação de Vigilância em Saúde do Amazonas · Dra. Rosemary Costa Pinto · Base: <a href="{_esc(FVS_BASE)}" target="_blank" rel="noopener noreferrer" style="color:#fff;text-decoration:underline">fvs.am.gov.br</a></p>
       </div>
-      <div class="selo">CIEVS</div>
+      <div class="selo">FVS-RCP · CIEVS</div>
     </div>
   </header>
 
+  <div class="atalhos">
+    <div class="atalhos-inner">
+      <span class="atalhos-rotulo">Portal FVS-RCP</span>
+      {atalhos_html}
+    </div>
+  </div>
+
   <div class="container">
     <div class="controles">
-      <nav class="abas" aria-label="Filtro por região">
+      <nav class="abas" aria-label="Filtro de notícias">
         <a class="{classe_aba('')}" href="{montar_query('', busca, mostrar_todas)}">Todas</a>
+        <a class="{classe_aba('FVS-RCP')}" href="{montar_query('', busca, mostrar_todas, fonte='FVS-RCP')}">FVS-RCP ({total_fvs})</a>
         <a class="{classe_aba('Amazonas')}" href="{montar_query('Amazonas', busca, mostrar_todas)}">Amazonas</a>
         <a class="{classe_aba('Brasil')}" href="{montar_query('Brasil', busca, mostrar_todas)}">Brasil</a>
       </nav>
 
       <div class="busca">
         <form method="get" action="/">
-          <input type="hidden" name="regiao" value="{_esc(regiao_filtro)}">
+          {"<input type='hidden' name='fonte' value='FVS-RCP'>" if fonte_filtro == 'FVS-RCP' else "<input type='hidden' name='regiao' value='" + _esc(regiao_filtro) + "'>"}
           {"<input type='hidden' name='tudo' value='1'>" if mostrar_todas else ""}
           <input type="text" name="q" value="{_esc(busca)}" placeholder="Buscar por palavra-chave...">
           <button type="submit">Buscar</button>
@@ -958,7 +1175,7 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
 
     <div class="resumo-bar">
       <span><strong>{len(filtradas)}</strong> notícia(s) exibida(s)</span>
-      <span>Total carregado: <strong>{total}</strong> (Amazonas: {total_am} | Brasil: {total_br})</span>
+      <span>Total carregado: <strong>{total}</strong> (FVS-RCP: {total_fvs} | Amazonas: {total_am} | Brasil: {total_br})</span>
       <span>Fontes: <strong>{fontes_ok}/{fontes_total}</strong> com leitura OK</span>
       <span class="spacer">Atualizado em: <strong>{_esc(_formatar_ts(atualizado_em))}</strong></span>
       <a class="btn-limpar" href="{alternar_filtro_href}">{texto_alternar}</a>
@@ -972,7 +1189,7 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
 
       <aside class="painel">
         <h3>Fontes monitoradas</h3>
-        <p>Filtro apertado: fontes gerais só entram com termo de saúde no título ou resumo; fontes de saúde passam direto. Use «Mostrar todas» como escape.</p>
+        <p>Base: notícias oficiais da <strong>FVS-RCP</strong> (portal fvs.am.gov.br). Complemento: fontes RSS de saúde. Nas fontes gerais, só entram matérias com termo de saúde no título ou resumo; use «Mostrar todas» como escape.</p>
         <ul class="status-lista">
           {''.join(status_linhas) if status_linhas else '<li><span class="st-det">Nenhuma fonte configurada.</span></li>'}
         </ul>
@@ -981,7 +1198,7 @@ def renderizar_pagina(noticias: List[Noticia], status: List[StatusFonte],
 
     <footer class="rodape">
       <strong>CIEVS — Centro de Informações Estratégicas em Vigilância em Saúde</strong><br>
-      Monitoramento automatizado de notícias públicas para apoio à vigilância em saúde. Conteúdos de responsabilidade das respectivas fontes.<br>
+      Painel de apoio à vigilância em saúde, com base no portal da FVS-RCP/AM e em fontes públicas de notícias. Conteúdos de responsabilidade das respectivas fontes.<br>
       Uso exclusivo na rede interna — sem exposição à internet. Atualização automática a cada 10 minutos.<br>
       <a class="btn-limpar" href="/privacidade">Privacidade e LGPD</a>
     </footer>
@@ -1032,10 +1249,10 @@ def renderizar_privacidade() -> str:
       font-size: 16px;
     }}
     .topo {{
-      background: linear-gradient(115deg, #0b6e4f 0%, #0a5a86 100%);
+      background: linear-gradient(115deg, #197240 0%, #0CA959 100%);
       color: #fff;
       padding: 24px 20px;
-      border-bottom: 5px solid #084f39;
+      border-bottom: 5px solid #125530;
     }}
     .topo-inner {{
       max-width: 980px;
@@ -1058,13 +1275,13 @@ def renderizar_privacidade() -> str:
     .container {{ max-width: 980px; margin: 0 auto; padding: 24px 20px 40px; }}
     .card {{
       background: #fff;
-      border: 1px solid #d3dfeb;
-      border-left: 5px solid #0b6e4f;
+      border: 1px solid #d3e3d8;
+      border-left: 5px solid #197240;
       border-radius: 8px;
       padding: 24px 28px;
       margin-bottom: 18px;
     }}
-    h2 {{ margin: 0 0 10px; font-size: 21px; color: #0a5a86; }}
+    h2 {{ margin: 0 0 10px; font-size: 21px; color: #197240; }}
     h3 {{ margin: 18px 0 6px; font-size: 17px; }}
     p, li {{ color: #3a4b5c; }}
     ul {{ margin: 8px 0 0; padding-left: 22px; }}
@@ -1081,7 +1298,7 @@ def renderizar_privacidade() -> str:
       display: inline-block;
       margin-bottom: 16px;
       padding: 10px 16px;
-      background: #0b6e4f;
+      background: #197240;
       color: #fff;
       border-radius: 6px;
       text-decoration: none;
@@ -1108,7 +1325,7 @@ def renderizar_privacidade() -> str:
 
     <section class="card">
       <h2>O que este site faz</h2>
-      <p>Este monitor reúne manchetes, resumos e links de notícias públicas divulgadas por fontes oficiais e veículos de imprensa (Ministério da Saúde, Agência Brasil, G1 e Portal Amazonas), para apoio à vigilância em saúde pelo CIEVS.</p>
+      <p>Este painel tem como base o portal oficial da <strong>Fundação de Vigilância em Saúde do Amazonas – Dra. Rosemary Costa Pinto (FVS-RCP)</strong> (<a href="{_esc(FVS_BASE)}" target="_blank" rel="noopener noreferrer">fvs.am.gov.br</a>), de onde lê as notícias publicadas em <code>/noticias</code> e oferece atalhos para Painéis de Dados, Boletins Epidemiológicos e a Revista Vigilância em Pauta. Complementa com manchetes, resumos e links de fontes públicas (Ministério da Saúde, Agência Brasil, G1 e Portal Amazonas), para apoio à vigilância em saúde pelo CIEVS.</p>
       <p>Cada notícia é exibida apenas com <strong>título, resumo, nome da fonte, região, data e link para a matéria original</strong>. Nenhum conteúdo integral é copiado ou republicado.</p>
     </section>
 
@@ -1246,6 +1463,7 @@ class Handler(BaseHTTPRequestHandler):
             regiao = (qs.get("regiao", [""])[0] or "").strip()
             busca = (qs.get("q", [""])[0] or "").strip()
             mostrar_todas = (qs.get("tudo", [""])[0] or "").strip() == "1"
+            fonte_filtro = "FVS-RCP" if (qs.get("fonte", [""])[0] or "").strip() == "FVS-RCP" else ""
 
             # Rotas permitidas — nenhum arquivo do disco é servido
             if caminho == "/favicon.ico":
@@ -1263,7 +1481,9 @@ class Handler(BaseHTTPRequestHandler):
             if caminho == "/atualizar":
                 obter_noticias(forcar=True)
                 params = []
-                if regiao:
+                if fonte_filtro:
+                    params.append("fonte=FVS-RCP")
+                elif regiao:
                     params.append("regiao=" + _esc(regiao))
                 if busca:
                     params.append("q=" + _esc(busca))
@@ -1287,7 +1507,8 @@ class Handler(BaseHTTPRequestHandler):
                 obter_todas() if mostrar_todas else obter_noticias()
             )
             pagina = renderizar_pagina(
-                noticias, status, atualizado_em, regiao, busca, mostrar_todas
+                noticias, status, atualizado_em, regiao, busca, mostrar_todas,
+                fonte_filtro
             )
             registrar_acesso(caminho or "/", 200)
             self._responder_html(pagina)
